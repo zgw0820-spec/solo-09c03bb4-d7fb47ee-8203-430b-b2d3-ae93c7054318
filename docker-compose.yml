@@ -1,0 +1,55 @@
+services:
+  restoration:
+    build: .
+    image: branch-restoration:local
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment:
+      PDU_BASE_URL: http://pdu-stub:8001
+      PDU_ACK_TIMEOUT_S: "0.5"
+      PDU_HTTP_TIMEOUT_S: "2"
+      RECONCILE_INTERVAL_S: "0.1"
+      ENABLE_ADMIN_RESET: "true"
+    ports:
+      - "8000:8000"
+    depends_on:
+      pdu-stub:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz').read()"
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 3s
+
+  pdu-stub:
+    build: .
+    image: branch-restoration:local
+    command:
+      - uvicorn
+      - pdu_stub.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz').read()"
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 3s
