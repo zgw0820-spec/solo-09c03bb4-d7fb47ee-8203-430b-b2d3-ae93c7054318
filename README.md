@@ -12,16 +12,22 @@
    `ack_timeout`，峰值额度**继续占用**——命令仍可能执行，不能假设失败。
 4. **确认稳定后改计稳态**：仅当 PDU 报告插座已带电且 `stable=true`，且该插座最新
    命令就是本次命令时，才把占用从峰值降为 `steady_amps`，状态变为 `stable`。
-5. **确认未执行才全额退回**：仅当 PDU 明确返回命令 `terminal=true` 且
-   `executed=false`（包括轮询命令记录后得知）时，释放全部额度，状态
+5. **确认未执行才全额退回**：按原指令号查到命令记录 `terminal=true` 且
+   `executed=false`（或插座状态里的最新命令给出同样确证）时，释放全部额度，状态
    `released_not_executed`。此状态不占用额度，可重新发起新的上电尝试。
-6. **有额度就放行**：只要当前剩余额度够本次峰值，即使前面有插座在
+6. **两条证据路互相独立、谁先确证谁生效**：插座状态查询与命令记录查询是两路
+   独立轮询。任一路拿到正向确证就立刻更新额度；一路报错或慢查询不阻塞另一路，
+   缺少确证时一律保留峰值。额度一降且余量够排队插座的峰值，立即下发上电指令，
+   不等另一路查询、也不等其他插座回包。
+7. **每路最多一个在途请求**：每只插座的状态查询、指令查询各自最多只有一个请求
+   在途；上一轮结束后下一个协调周期才会重发，慢 PDU 不会堆积重复查询。
+8. **有额度就放行**：只要当前剩余额度够本次峰值，即使前面有插座在
    `waiting_capacity` 排队，或有插座处于 `ack_timeout` / `starting`，也立即上电。
-7. **重复申请只回原进度**：插座处于 `waiting_capacity`、`starting`、`ack_timeout`
+9. **重复申请只回原进度**：插座处于 `waiting_capacity`、`starting`、`ack_timeout`
    或 `stable` 时再次提交，返回 `200` 和**原有进度**，不重复占额、不重复下发命令。
-8. **额度不足时排队**：默认 `wait_for_capacity=true` 进入 `waiting_capacity`（不占额）；
-   置 `false` 则立即返回 `409 insufficient_capacity`，且不留任何记录。
-9. **上限不能低于已占额度**：返回 `409 limit_below_usage`，避免出现负余量。
+10. **额度不足时排队**：默认 `wait_for_capacity=true` 进入 `waiting_capacity`（不占额）；
+    置 `false` 则立即返回 `409 insufficient_capacity`，且不留任何记录。
+11. **上限不能低于已占额度**：返回 `409 limit_below_usage`，避免出现负余量。
 
 ## 状态机
 
@@ -33,8 +39,9 @@
 | `stable` | PDU 确认带电且稳定 | `steady_amps` |
 | `released_not_executed` | PDU 确认终态且未执行 | 0 |
 
-服务内部有后台协调器按 `RECONCILE_INTERVAL_S` 轮询 PDU 插座状态与命令记录；
-额度释放/降档后会自动按先来后到唤醒排队插座。
+服务内部有后台协调器按 `RECONCILE_INTERVAL_S` 轮询 PDU 插座状态与命令记录：
+两路查询互相独立，每只插座每路最多一个在途请求；任一路给出正向确证即更新额度，
+额度释放/降档后会自动按先来后到立即唤醒排队插座。
 
 ## API
 
@@ -71,7 +78,8 @@ python examples/demo.py
 ```
 
 脚本依次演示：延迟上电（峰值→稳态）、回执丢失但仍占峰值、回执丢失且命令被拒后
-全额退回、以及在别的插座排队/回执超时时并行放行。
+全额退回、在别的插座排队/回执超时时并行放行、状态接口报错时由命令记录一路独立
+退额并唤醒排队插座、命令接口报错时由插座状态一路独立确认稳态。
 
 手动调用示例见 [examples/API.md](examples/API.md)。
 
@@ -92,6 +100,19 @@ curl -X PUT localhost:8001/pdu/outlets/B1/settings \
 curl -X PUT localhost:8001/pdu/outlets/C1/settings \
   -H 'content-type: application/json' \
   -d '{"mode":"lost_ack_rejected"}'
+
+# 读取侧故障注入（验证两路证据互相独立）
+# 插座状态接口报错 / 慢查询，命令记录接口正常
+curl -X PUT localhost:8001/pdu/outlets/E1/settings \
+  -H 'content-type: application/json' \
+  -d '{"outlet_status_fail":true}'
+curl -X PUT localhost:8001/pdu/outlets/G1/settings \
+  -H 'content-type: application/json' \
+  -d '{"outlet_status_delay_s":5}'
+# 命令记录接口报错，插座状态接口正常
+curl -X PUT localhost:8001/pdu/outlets/F1/settings \
+  -H 'content-type: application/json' \
+  -d '{"command_status_fail":true}'
 ```
 
 ## 测试与自测

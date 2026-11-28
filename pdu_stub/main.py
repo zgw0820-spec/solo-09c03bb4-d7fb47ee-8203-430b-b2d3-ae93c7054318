@@ -29,6 +29,13 @@ class OutletSettings(BaseModel):
     power_on_delay_s: float = Field(default=0.0, ge=0)
     # Extra time after the outlet is live before it is reported stable.
     stable_delay_s: float = Field(default=0.0, ge=0)
+    # Read-side fault injection (used to demo reconciliation resilience):
+    # when set, the outlet status endpoint sleeps / fails while the command
+    # record endpoint keeps working, and vice versa.
+    outlet_status_delay_s: float = Field(default=0.0, ge=0)
+    outlet_status_fail: bool = False
+    command_status_delay_s: float = Field(default=0.0, ge=0)
+    command_status_fail: bool = False
 
 
 class PowerOnBody(BaseModel):
@@ -113,7 +120,18 @@ async def reset() -> dict:
 
 @app.get("/pdu/outlets/{outlet_id}")
 async def get_outlet(outlet_id: str) -> dict:
-    return _outlet_status(_outlet(outlet_id), time.monotonic())
+    outlet = _outlet(outlet_id)
+    settings = outlet.settings
+    if settings.outlet_status_delay_s:
+        await asyncio.sleep(settings.outlet_status_delay_s)
+    if settings.outlet_status_fail:
+        # Simulate an erroring status endpoint (500). The restoration service
+        # must keep the peak charge while independently polling the command
+        # record route.
+        raise HTTPException(
+            status_code=500, detail="injected outlet status failure"
+        )
+    return _outlet_status(outlet, time.monotonic())
 
 
 @app.get("/pdu/outlets/{outlet_id}/settings")
@@ -130,6 +148,15 @@ async def put_settings(outlet_id: str, settings: OutletSettings) -> OutletSettin
 @app.get("/pdu/outlets/{outlet_id}/commands/{command_id}")
 async def get_command(outlet_id: str, command_id: str) -> dict:
     outlet = _outlet(outlet_id)
+    settings = outlet.settings
+    if settings.command_status_delay_s:
+        await asyncio.sleep(settings.command_status_delay_s)
+    if settings.command_status_fail:
+        # Simulate an erroring command endpoint; the outlet status route must
+        # still be able to confirm a stable start on its own.
+        raise HTTPException(
+            status_code=500, detail="injected command status failure"
+        )
     for command in outlet.commands:
         if command.command_id == command_id:
             status, executed, terminal = _command_status(command, time.monotonic())

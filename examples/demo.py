@@ -10,6 +10,10 @@ Scenarios
    non-execution, then all quota is released.
 4. Parallel start: an outlet with enough remaining quota starts even though
    another outlet is waiting for quota and a third is in ack-timeout.
+5. Outlet status endpoint errors: the command record route alone releases the
+   quota of a terminal, never-executed command and frees a queued outlet.
+6. Command endpoint errors: the outlet status route alone confirms the outlet
+   is on and stable and switches the charge to steady-state current.
 
 Usage (stack running):
     python examples/demo.py
@@ -199,6 +203,77 @@ async def scenario_parallel(
     print()
 
 
+async def scenario_status_endpoint_failing(
+    rest: httpx.AsyncClient, pdu: httpx.AsyncClient
+) -> None:
+    print("== 5) Outlet status endpoint errors; command route releases quota ==")
+    await reset(rest, pdu)
+    # Rejection receipt is lost; additionally the outlet *status* endpoint
+    # keeps erroring. The command record endpoint must release quota on its own.
+    await pdu.put(
+        "/pdu/outlets/E1/settings",
+        json={
+            "mode": "lost_ack_rejected",
+            "ack_delay_s": 30,
+            "outlet_status_fail": True,
+        },
+    )
+    issued = (await rest.post(
+        "/outlets/E1/power-on", json={"peak_amps": 8, "steady_amps": 2}
+    )).json()
+    show("issued (ack lost, status endpoint failing)", issued)
+
+    # A queued outlet that only fits once E1's quota is returned.
+    queued = (await rest.post(
+        "/outlets/E2/power-on", json={"peak_amps": 8, "steady_amps": 2}
+    )).json()
+    show("E2 queued", queued)
+
+    released = await wait_state(
+        rest, "E1", {"released_not_executed"}, timeout=10
+    )
+    show("E1 released via command record", released)
+    branch = (await rest.get("/branch")).json()
+    print(
+        f"  branch after release: {branch['used_amps']} A used, "
+        f"{branch['remaining_amps']} A free, waiting={branch['waiting_outlets']}"
+    )
+    e2 = await wait_state(
+        rest, "E2", {"starting", "ack_timeout", "stable"}, timeout=10
+    )
+    show("E2 promoted without any outlet-status answer", e2)
+    print()
+
+
+async def scenario_command_endpoint_failing(
+    rest: httpx.AsyncClient, pdu: httpx.AsyncClient
+) -> None:
+    print("== 6) Command endpoint errors; outlet status route confirms stable ==")
+    await reset(rest, pdu)
+    # Acknowledgement lost and the *command* endpoint keeps erroring; the
+    # outlet still comes up and reports stable on its own.
+    await pdu.put(
+        "/pdu/outlets/F1/settings",
+        json={
+            "mode": "lost_ack",
+            "ack_delay_s": 30,
+            "power_on_delay_s": 1.0,
+            "stable_delay_s": 0.3,
+            "command_status_fail": True,
+        },
+    )
+    issued = (await rest.post(
+        "/outlets/F1/power-on", json={"peak_amps": 8, "steady_amps": 2}
+    )).json()
+    show("issued (ack lost, command endpoint failing)", issued)
+
+    stable = await wait_state(rest, "F1", {"stable"}, timeout=15)
+    show("F1 stable via outlet status", stable)
+    branch = (await rest.get("/branch")).json()
+    print(f"  branch after stable: {branch['used_amps']} A used, "
+          f"{branch['remaining_amps']} A free\n")
+
+
 async def main() -> int:
     async with httpx.AsyncClient(base_url=REST, timeout=10) as rest, \
             httpx.AsyncClient(base_url=PDU, timeout=10) as pdu:
@@ -213,6 +288,8 @@ async def main() -> int:
         await scenario_lost_ack(rest, pdu)
         await scenario_lost_rejection(rest, pdu)
         await scenario_parallel(rest, pdu)
+        await scenario_status_endpoint_failing(rest, pdu)
+        await scenario_command_endpoint_failing(rest, pdu)
     print("All demo scenarios completed.")
     return 0
 

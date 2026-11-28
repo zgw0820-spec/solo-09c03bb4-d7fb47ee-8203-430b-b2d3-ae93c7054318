@@ -6,19 +6,40 @@ A power-on start is charged against the branch limit at ``peak_amps`` from the
 moment the command is issued. The charge is only reduced when the PDU gives
 positive evidence:
 
-* outlet reported on **and** stable -> switch to ``steady_amps``;
-* command reported terminal **and** executed == false -> release everything.
+* outlet reported on **and** stable after *this* command -> switch to
+  ``steady_amps``;
+* the command record looked up by the original command id is terminal and was
+  never executed -> release everything.
 
 A lost acknowledgement, an unreachable PDU or an outlet that still reports off
 are all ambiguous and keep the full peak charge. The service never guesses.
+
+Two independent evidence routes
+-------------------------------
+Each transient attempt is reconciled through two independent PDU polls:
+
+1. the outlet status route (``GET /pdu/outlets/{id}``);
+2. the command record route (``GET /pdu/outlets/{id}/commands/{command_id}``).
+
+Either route may confirm the outcome on its own. A failing or slow outlet
+status call never blocks the command lookup (and vice versa): positive
+evidence from either route updates the quota immediately, and as soon as the
+remaining quota fits a queued outlet its power-on command is dispatched
+without waiting for the other route or for any other outlet's reply.
+
+Per outlet and per query kind there is **at most one in-flight request**: a
+slow PDU cannot accumulate duplicate polls, and the same request is simply
+retried on the next reconcile pass once the previous one has finished.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
 from uuid import uuid4
 
 from .config import Settings
@@ -100,6 +121,9 @@ class RestorationService:
         self._attempts: dict[str, list[Attempt]] = {}
         self._seq = 0
         self._task: asyncio.Task | None = None
+        # (outlet_id, kind) -> in-flight poll task. Kind is "outlet" or
+        # "command"; at most one request of each kind per outlet at a time.
+        self._poll_tasks: dict[tuple[str, str], asyncio.Task] = {}
 
     # ------------------------------------------------------------------ life
     async def start(self) -> None:
@@ -118,8 +142,18 @@ class RestorationService:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        # Drain background polls before closing the HTTP client underneath.
+        await self._drain_polls()
         if self._owns_pdu and self._pdu is not None:
             await self._pdu.aclose()
+
+    async def _drain_polls(self) -> None:
+        tasks = list(self._poll_tasks.values())
+        self._poll_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @property
     def pdu(self) -> PduClient:
@@ -146,6 +180,7 @@ class RestorationService:
     # --------------------------------------------------------------- public
     async def reset(self) -> None:
         """Demo/test helper only; disabled unless explicitly configured."""
+        await self._drain_polls()
         async with self._lock:
             self._limit_amps = None
             self._attempts.clear()
@@ -335,144 +370,217 @@ class RestorationService:
 
     # ---------------------------------------------------------- reconcile
     async def reconcile_once(self) -> None:
-        async with self._lock:
-            snapshot = [
-                (attempt.outlet_id, attempt.command_id)
-                for attempt in self._transient_attempts_locked()
-            ]
+        """Ensure every transient attempt has its two evidence polls running.
 
-        observations: dict[tuple[str, str], dict] = {}
-        for outlet_id, command_id in snapshot:
-            observation: dict = {"outlet": None, "command": None}
-            try:
-                observation["outlet"] = await self.pdu.get_outlet(outlet_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                observation["error"] = exc
-                observations[(outlet_id, command_id)] = observation
-                continue
-            try:
-                # Ask for our command's own record. Terminal non-execution is
-                # positive evidence even if another command has since touched
-                # the outlet. A missing/unsupported command lookup is not fatal:
-                # outlet status alone can still confirm a stable start.
-                observation["command"] = await self.pdu.get_command(
-                    outlet_id, command_id
+        Polls run as independent background tasks. Per ``(outlet, kind)`` at
+        most one request is in flight, so a slow endpoint never accumulates
+        duplicate calls; a finished poll is simply re-issued on the next pass.
+        Evidence from either route is applied the moment it arrives.
+        """
+        async with self._lock:
+            for attempt in self._transient_attempts_locked():
+                self._ensure_poll_locked(
+                    attempt,
+                    "outlet",
+                    lambda a=attempt: self._outlet_poll(
+                        a.outlet_id, a.command_id
+                    ),
                 )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("command lookup failed for %s: %s", command_id, exc)
-            observations[(outlet_id, command_id)] = observation
+                self._ensure_poll_locked(
+                    attempt,
+                    "command",
+                    lambda a=attempt: self._command_poll(
+                        a.outlet_id, a.command_id
+                    ),
+                )
 
-        capacity_freed = False
-        async with self._lock:
-            for (outlet_id, command_id), observation in observations.items():
+    def _ensure_poll_locked(
+        self,
+        attempt: Attempt,
+        kind: str,
+        factory: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        key = (attempt.outlet_id, kind)
+        existing = self._poll_tasks.get(key)
+        if existing is not None and not existing.done():
+            # The previous request for this route is still in flight: do not
+            # start a duplicate. It will be retried on the next pass.
+            return
+        task = asyncio.create_task(factory(), name=f"pdu-poll-{kind}-{attempt.outlet_id}")
+        self._poll_tasks[key] = task
+        task.add_done_callback(
+            lambda t, k=key: self._poll_done(k, t)
+        )
+
+    def _poll_done(self, key: tuple[str, str], task: asyncio.Task) -> None:
+        # Only drop the registry entry when it still points at this task; a
+        # newer poll (e.g. after a reset) must not be removed by a stale one.
+        if self._poll_tasks.get(key) is task:
+            self._poll_tasks.pop(key, None)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:  # pragma: no cover - poll bodies swallow errors
+            logger.exception("PDU poll %s failed", key, exc_info=exc)
+
+    async def _outlet_poll(self, outlet_id: str, command_id: str) -> None:
+        try:
+            outlet = await self.pdu.get_outlet(outlet_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # The status route is unavailable. This is not evidence of
+            # anything: keep the peak charge. The command route keeps polling
+            # independently and can still confirm terminal non-execution.
+            logger.debug("outlet lookup failed for %s: %s", outlet_id, exc)
+            async with self._lock:
                 attempt = self._find_attempt_locked(outlet_id, command_id)
                 if attempt is None or attempt.state not in TRANSIENT_STATES:
-                    continue
+                    return
+                attempt.updated_at = _utcnow()
+                attempt.last_checked_at = attempt.updated_at
+                attempt.message = (
+                    "Could not read PDU outlet status; peak current stays "
+                    f"reserved ({type(exc).__name__}). The command record is "
+                    "still being checked independently."
+                )
+            return
 
-                error = observation.get("error")
-                if error is not None:
-                    attempt.updated_at = _utcnow()
-                    attempt.last_checked_at = attempt.updated_at
-                    attempt.message = (
-                        "Could not read PDU outlet status; peak current stays "
-                        f"reserved ({type(error).__name__})."
-                    )
-                    continue
-
-                outlet = observation.get("outlet")
-                command = observation.get("command")
-                now = _utcnow()
-                attempt.last_checked_at = now
-                attempt.updated_at = now
-
-                if outlet is not None:
-                    attempt.outlet_power = outlet.get("power")
-                    attempt.outlet_stable = outlet.get("stable")
-
-                if self._is_terminal_non_execution(outlet, command, command_id):
-                    reason = (command or {}).get("reason") or (
-                        (outlet or {}).get("last_command") or {}
-                    ).get("reason")
-                    attempt.state = OutletState.RELEASED_NOT_EXECUTED
-                    attempt.reserved_amps = 0.0
-                    attempt.ack_received = False
-                    attempt.message = (
-                        "PDU confirmed the power-on command is terminal and was "
-                        "not executed"
-                        + (f" ({reason})" if reason else "")
-                        + ". All quota released."
-                    )
-                    capacity_freed = True
-                    continue
-
-                if outlet is not None and outlet.get("power") == "on":
-                    # Only take credit for a live outlet when the PDU's latest
-                    # command is ours. If another command changed the outlet,
-                    # our own command's effect is still ambiguous.
-                    ours = self._outlet_command_is_ours(outlet, command_id)
-                    if outlet.get("stable") and ours:
-                        new_state = OutletState.STABLE
-                        new_reserved = attempt.steady_amps
-                        attempt.message = (
-                            "Outlet is on and stable. Quota is now counted at the "
-                            "steady-state current."
-                        )
-                    else:
-                        new_state = (
-                            OutletState.STARTING
-                            if attempt.ack_received
-                            else OutletState.ACK_TIMEOUT
-                        )
-                        new_reserved = attempt.peak_amps
-                        if not ours:
-                            attempt.message = (
-                                "PDU reports the outlet live but the latest "
-                                "command is not ours; peak current remains "
-                                "reserved because our command's effect is unclear."
-                            )
-                        else:
-                            attempt.message = (
-                                "PDU reports the outlet live but not yet stable; "
-                                "peak current remains reserved."
-                            )
-                    if new_state != attempt.state or new_reserved != attempt.reserved_amps:
-                        capacity_freed = capacity_freed or (
-                            new_reserved < attempt.reserved_amps
-                        )
-                    attempt.state = new_state
-                    attempt.reserved_amps = new_reserved
-                    continue
-
-                # Outlet is off (or unknown): still ambiguous. Hold the peak.
-                attempt.reserved_amps = attempt.peak_amps
-                if not attempt.ack_received:
-                    if now < attempt.ack_deadline_at:
-                        # The in-flight call may still acknowledge.
-                        attempt.state = OutletState.STARTING
-                        attempt.message = (
-                            "Power-on command issued; waiting for the PDU "
-                            "acknowledgement. Peak current is reserved."
-                        )
-                    else:
-                        attempt.state = OutletState.ACK_TIMEOUT
-                        attempt.message = (
-                            "Power-on acknowledgement is missing and the outlet "
-                            "still reports off. Peak current stays reserved "
-                            "because the command may still execute."
-                        )
-                else:
-                    attempt.state = OutletState.STARTING
-                    attempt.message = (
-                        "PDU acknowledges the command but the outlet still reports "
-                        "off. Peak current stays reserved while it starts."
-                    )
-
-        if capacity_freed:
+        freed = False
+        async with self._lock:
+            freed = self._apply_outlet_observation_locked(
+                outlet_id, command_id, outlet
+            )
+        # A confirmed steady state or terminal non-execution frees quota: give
+        # queued outlets their power-on command immediately, without waiting
+        # for the other route or any other outlet's reply.
+        if freed:
             await self.promote_waiters()
+
+    async def _command_poll(self, outlet_id: str, command_id: str) -> None:
+        try:
+            command = await self.pdu.get_command(outlet_id, command_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A failing command lookup never blocks the outlet status route;
+            # ambiguous, so the peak charge is left untouched.
+            logger.debug("command lookup failed for %s: %s", command_id, exc)
+            return
+
+        freed = False
+        async with self._lock:
+            attempt = self._find_attempt_locked(outlet_id, command_id)
+            if attempt is None or attempt.state not in TRANSIENT_STATES:
+                return
+            now = _utcnow()
+            attempt.last_checked_at = now
+            attempt.updated_at = now
+            if self._is_terminal_non_execution(None, command, command_id):
+                reason = (command or {}).get("reason")
+                attempt.state = OutletState.RELEASED_NOT_EXECUTED
+                attempt.reserved_amps = 0.0
+                attempt.ack_received = False
+                attempt.message = (
+                    "PDU command record confirms the power-on command is "
+                    "terminal and was not executed"
+                    + (f" ({reason})" if reason else "")
+                    + ". All quota released."
+                )
+                freed = True
+        if freed:
+            await self.promote_waiters()
+
+    def _apply_outlet_observation_locked(
+        self, outlet_id: str, command_id: str, outlet: dict | None
+    ) -> bool:
+        """Apply one outlet-status observation. Returns True if quota dropped."""
+        attempt = self._find_attempt_locked(outlet_id, command_id)
+        if attempt is None or attempt.state not in TRANSIENT_STATES:
+            return False
+
+        now = _utcnow()
+        attempt.last_checked_at = now
+        attempt.updated_at = now
+
+        if outlet is not None:
+            attempt.outlet_power = outlet.get("power")
+            attempt.outlet_stable = outlet.get("stable")
+
+        # The outlet's own last-command view can also prove terminal
+        # non-execution, even if the command endpoint is unavailable.
+        if self._is_terminal_non_execution(outlet, None, command_id):
+            reason = ((outlet or {}).get("last_command") or {}).get("reason")
+            attempt.state = OutletState.RELEASED_NOT_EXECUTED
+            attempt.reserved_amps = 0.0
+            attempt.ack_received = False
+            attempt.message = (
+                "PDU confirmed the power-on command is terminal and was "
+                "not executed"
+                + (f" ({reason})" if reason else "")
+                + ". All quota released."
+            )
+            return True
+
+        if outlet is not None and outlet.get("power") == "on":
+            # Only take credit for a live outlet when the PDU's latest
+            # command is ours. If another command changed the outlet,
+            # our own command's effect is still ambiguous.
+            ours = self._outlet_command_is_ours(outlet, command_id)
+            if outlet.get("stable") and ours:
+                new_state = OutletState.STABLE
+                new_reserved = attempt.steady_amps
+                attempt.message = (
+                    "Outlet is on and stable. Quota is now counted at the "
+                    "steady-state current."
+                )
+            else:
+                new_state = (
+                    OutletState.STARTING
+                    if attempt.ack_received
+                    else OutletState.ACK_TIMEOUT
+                )
+                new_reserved = attempt.peak_amps
+                if not ours:
+                    attempt.message = (
+                        "PDU reports the outlet live but the latest "
+                        "command is not ours; peak current remains "
+                        "reserved because our command's effect is unclear."
+                    )
+                else:
+                    attempt.message = (
+                        "PDU reports the outlet live but not yet stable; "
+                        "peak current remains reserved."
+                    )
+            freed = new_reserved < attempt.reserved_amps
+            attempt.state = new_state
+            attempt.reserved_amps = new_reserved
+            return freed
+
+        # Outlet is off (or unknown): still ambiguous. Hold the peak.
+        attempt.reserved_amps = attempt.peak_amps
+        if not attempt.ack_received:
+            if now < attempt.ack_deadline_at:
+                # The in-flight call may still acknowledge.
+                attempt.state = OutletState.STARTING
+                attempt.message = (
+                    "Power-on command issued; waiting for the PDU "
+                    "acknowledgement. Peak current is reserved."
+                )
+            else:
+                attempt.state = OutletState.ACK_TIMEOUT
+                attempt.message = (
+                    "Power-on acknowledgement is missing and the outlet "
+                    "still reports off. Peak current stays reserved "
+                    "because the command may still execute."
+                )
+        else:
+            attempt.state = OutletState.STARTING
+            attempt.message = (
+                "PDU acknowledges the command but the outlet still reports "
+                "off. Peak current stays reserved while it starts."
+            )
+        return False
 
     async def promote_waiters(self) -> None:
         to_send: list[Attempt] = []
